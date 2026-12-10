@@ -1,0 +1,611 @@
+diff --git a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+index 43df3e89e358..2e70fb564081 100644
+--- a/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
++++ b/llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp
+@@ -229,6 +229,43 @@ public:
+ namespace {
+ // Helper functions and classes used for emitting Swift async function
+ // information.
++//
++// SPECULATIVE: this is a work-in-progress branch for pairing on, not a
++// reviewed design. "CHANGED:" comments mark changes from the original patch
++// and why; "NOTE:" comments mark known limitations.
++//
++// The goal is to let tools tell whether a PC is in an async funclet (and which
++// kind) without debug info and without one relocation or symbol per funclet,
++// which would get in the way of linker garbage collection. Per object file this
++// emits (ELF only, see where AsyncFuncHandler is registered):
++//
++//  1. A table at the end of .text, with one entry per async funclet in .text.
++//     Entries describe funclets relative to the table itself, and table and
++//     funclets share a section, so the assembler resolves every entry to a
++//     constant: the table has no relocations however many funclets there are
++//     (except with linker relaxation, see emitTable).
++//
++//  2. A slot in section "swift5_async_tables" holding the 32-bit offset from
++//     the slot to the table. The runtime walks all slots in an image using the
++//     linker-defined __start_swift5_async_tables/__stop_swift5_async_tables
++//     symbols. This is a single static PC-relative relocation per object,
++//     resolved at link time, so there are no dynamic relocations at all.
++//
++// Table layout (32-bit fields in target byte order, 4-byte aligned):
++//
++//   uint32 Version      // 1
++//   uint32 Flags        // bit 0: entries are sorted by ascending address
++//   uint32 NumEntries
++//   NumEntries times:
++//     uint32 Offset       // TableAddress - FuncStart (funclets precede table)
++//     uint32 KindAndSize  // (AsyncKind << 30) | (FuncEnd - FuncStart)
++//
++// So for an entry, FuncStart = TableAddress - Offset, and the funclet covers
++// [FuncStart, FuncStart + (KindAndSize & 0x3fffffff)).
++//
++// CHANGED: the header used to be two 64-bit fields (the comment said 4 bytes
++// each) and had no entry count, so a reader could not tell where the table
++// ends.
+ 
+ enum class AsyncKind {
+   AsyncEntry = 0,
+@@ -237,6 +274,16 @@ enum class AsyncKind {
+   NotAsync = 3,
+ };
+ 
++/// The frontend marks async functions with "async_entry"; CoroSplit moves it to
++/// the entry funclet and marks the other funclets "async_ret" or
++/// "async_continuation".
++///
++/// NOTE: Swift's IRGen currently only adds "async_entry" when targeting Mach-O
++/// (and only with EmitAsyncFramePushPopMetadata, on by default); see
++/// IRGenSILFunction::emitSILFunction in swift/lib/IRGen/IRGenSIL.cpp. Until
++/// that is enabled for ELF this table is never populated for Swift code. That
++/// change also needs to keep AsyncEntryReturnMetadataPass (which emits Mach-O
++/// sections) Mach-O only.
+ static AsyncKind getAsyncKind(const MachineFunction &MF) {
+   const Function &Func = MF.getFunction();
+   if (Func.hasFnAttribute("async_entry"))
+@@ -248,121 +295,223 @@ static AsyncKind getAsyncKind(const MachineFunction &MF) {
+   return AsyncKind::NotAsync;
+ }
+ 
+-/// Creates a section to place *the* pointer to the async table of this CU.
+-static MCSection *createAsyncTablePointersSection(MCContext &Ctx) {
+-  Triple::ObjectFormatType OF = Ctx.getTargetTriple().getObjectFormat();
+-
+-  switch (OF) {
+-  case Triple::ELF:
+-    // Program defined contents, occupies memory during execution.
+-    return Ctx.getELFSection(".asyncptr", ELF::SHT_PROGBITS, ELF::SHF_ALLOC);
+-  case Triple::MachO:
+-    // No dead stripping, has local relocations.
+-    return Ctx.getMachOSection("__DATA", "__asyncptr",
+-                               MachO::S_ATTR_NO_DEAD_STRIP |
+-                                   MachO::S_ATTR_LOC_RELOC,
+-                               SectionKind::getReadOnlyWithRel());
+-  case Triple::COFF:
+-    return Ctx.getCOFFSection(".asyncptr",
+-                              COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
+-                                  COFF::IMAGE_SCN_MEM_READ);
+-  default:
+-    break;
+-  }
+-  return nullptr;
++/// Creates the section holding this object's slot pointing at its async table.
++///
++/// CHANGED from ".asyncptr", SHF_ALLOC, holding an absolute pointer
++/// (Mach-O and COFF variants removed, as this is ELF only for now):
++///
++/// - The name must be a C identifier, or the linker does not define
++///   __start_/__stop_ symbols for it and the runtime cannot find it.
++///   NOTE: name to be agreed with the runtime, which needs a matching
++///   DECLARE_SWIFT_SECTION in swift/stdlib/public/runtime/SwiftRT-ELF.cpp.
++///   That macro also emits an empty retained ("aR") placeholder section with
++///   the same name, which is not SHF_LINK_ORDER. lld accepts the mix (tested),
++///   but GNU ld and gold are untested: if either rejects mixing ordered and
++///   unordered input sections, the placeholder needs the "o" flag too.
++///
++/// - SHF_LINK_ORDER, linked to .text: the linker keeps this section exactly
++///   when it keeps .text. Nothing references the slot, so as a plain section
++///   --gc-sections (passed by SwiftPM for every Linux release build) would drop
++///   it, and every table with it; marking it retained instead would make it pin
++///   .text alive.
++///
++/// - The slot is a relative offset, which needs no dynamic relocation, so the
++///   section can stay read-only. An absolute pointer needs a dynamic relocation,
++///   which a read-only section cannot take: lld rejects it ("relocation
++///   R_AARCH64_ABS64 cannot be used against local symbol") in shared libraries
++///   and in PIE executables, which the Swift driver produces by default on
++///   Linux.
++static MCSection *createAsyncTablesSection(MCContext &Ctx,
++                                           const MCSection &TextSec) {
++  return Ctx.getELFSection(
++      "swift5_async_tables", ELF::SHT_PROGBITS,
++      ELF::SHF_ALLOC | ELF::SHF_LINK_ORDER, /*EntrySize=*/0, /*Group=*/"",
++      /*IsComdat=*/false, MCSection::NonUniqueID,
++      static_cast<const MCSymbolELF *>(TextSec.getBeginSymbol()));
++}
++
++/// Whether \p Sec is execute-only (unreadable as data at runtime). The flag
++/// is processor-specific, and the same bit means something else on, e.g.,
++/// MIPS, so check the architecture first.
++static bool isExecuteOnly(const Triple &TT, const MCSection &Sec) {
++  unsigned Flags = static_cast<const MCSectionELF &>(Sec).getFlags();
++  if (TT.isAArch64())
++    return Flags & ELF::SHF_AARCH64_PURECODE;
++  if (TT.isARM() || TT.isThumb())
++    return Flags & ELF::SHF_ARM_PURECODE;
++  return false;
+ }
+ 
+ class AsyncFuncHandler : public AsmPrinterHandler {
+ public:
+-  static constexpr auto AsyncTablePtrSymbolName = "__async_table_ptr";
+-
+   AsyncFuncHandler(AsmPrinter &A) : Printer(A) {}
+ 
+ protected:
+   void beginFunction(const MachineFunction *MF) override {
++    PendingStart = nullptr;
+     AsyncKind Kind = getAsyncKind(*MF);
+     if (Kind == AsyncKind::NotAsync)
+       return;
+-    AsyncKinds.push_back(Kind);
+-    MCSymbol *Start = Printer.getFunctionBegin();
+-    if (!Start)
+-      Start = Printer.createTempSymbol("");
+-    Starts.push_back(Start);
++
++    // CHANGED: only funclets in .text get an entry. "FuncStart - table" is an
++    // assembly-time constant only if both are in the same section. Across
++    // sections it is either an assembler error ("Cannot represent a difference
++    // across sections") or, with the subtraction reversed, a relocation per
++    // entry, which is what this design avoids. For a COMDAT funclet that
++    // relocation also breaks the link ("relocation refers to a discarded
++    // section") whenever the linker discards a duplicate copy, with or without
++    // --gc-sections.
++    //
++    // NOTE: THIS DOES NOT WORK WITH -function-sections. Every function then
++    // gets its own section, so every funclet is skipped and no table is
++    // emitted. The same applies, function by function, to:
++    //   - COMDAT functions. Swift does not put functions in COMDATs on ELF
++    //     today (see ApplyIRLinkage in swift/include/swift/IRGen/Linking.h),
++    //     but that is marked as a TODO.
++    //   - Explicit section attributes.
++    //   - PGO hot/cold section prefixes (.text.hot., .text.unlikely.).
++    //   - The x86-64 large code model, which puts all code in .ltext.
++    //   - Basic block sections and machine function splitting, where one
++    //     function spans several sections.
++    // Supporting them would need one table per code section, placed in that
++    // section, each with its own slot in an SHF_LINK_ORDER section linked to
++    // (and in the same group as) that code section, so the linker keeps or
++    // discards it along with the code. MCObjectFileInfo::getPCSection shows
++    // how to build such a section.
++    const MCSection *TextSec =
++        Printer.OutContext.getObjectFileInfo()->getTextSection();
++    if (MF->hasBBSections() ||
++        Printer.OutStreamer->getCurrentSectionOnly() != TextSec)
++      return;
++
++    // Use AsmPrinter's function begin label if it made one. It only does when
++    // something else needs it (debug info, EH tables, ...), so otherwise emit
++    // our own: beginFunction is called right after the point where AsmPrinter
++    // would have emitted its label (see emitFunctionHeader), so it is at the
++    // same address.
++    // CHANGED: the fallback used to create a symbol without emitting it, which
++    // left it undefined.
++    PendingStart = Printer.getFunctionBegin();
++    if (!PendingStart) {
++      PendingStart = Printer.createTempSymbol("async_func_begin");
++      Printer.OutStreamer->emitLabel(PendingStart);
++    }
++    PendingKind = Kind;
+   }
+ 
+-  void endFunction(const MachineFunction *MF) override {
+-    if (getAsyncKind(*MF) == AsyncKind::NotAsync)
++  // CHANGED: the end label is recorded here rather than in endFunction.
++  // markFunctionEnd is called right after AsmPrinter emits its function end
++  // label and before jump tables, constant pools and so on, so a fallback label
++  // emitted here is also at the right address. On ELF AsmPrinter always emits
++  // an end label because .size needs it, so the fallback is just a safety net.
++  void markFunctionEnd() override {
++    if (!PendingStart)
+       return;
+     MCSymbol *End = Printer.getFunctionEnd();
+-    if (!End)
+-      End = Printer.createTempSymbol("");
+-    Ends.push_back(End);
++    if (!End) {
++      End = Printer.createTempSymbol("async_func_end");
++      Printer.OutStreamer->emitLabel(End);
++    }
++    Entries.push_back({PendingStart, End, PendingKind});
++    PendingStart = nullptr;
+   }
+ 
++  void endFunction(const MachineFunction *MF) override {}
++
+   void endModule() override {
+-    if (Starts.empty())
++    if (Entries.empty())
+       return;
+     MCContext &Ctx = Printer.OutContext;
+-    MCSection *AsyncTablePointersSections =
+-        createAsyncTablePointersSection(Ctx);
+-    if (AsyncTablePointersSections == nullptr)
++    MCSection *TextSec = Ctx.getObjectFileInfo()->getTextSection();
++
++    // CHANGED: no table if .text is execute-only (AArch64 +execute-only, ARM
++    // purecode), as the runtime could not read it.
++    // NOTE: so execute-only code has no async table at all.
++    if (isExecuteOnly(Ctx.getTargetTriple(), *TextSec))
+       return;
+ 
+-    assert(Starts.size() == Ends.size());
+-    assert(Starts.size() == AsyncKinds.size());
+-
+-    // Place the tables inside the text section so that references to functions
+-    // are within the same section, and so that the table is always moved
+-    // together with the code.
+-    Printer.OutStreamer->switchSection(
+-        Ctx.getObjectFileInfo()->getTextSection());
+-    MCSymbol *ArraySym = Ctx.getOrCreateSymbol("__async_table");
+-    Printer.OutStreamer->emitLabel(ArraySym);
+-    emitTable(*ArraySym);
+-
+-    // Emit a section containing a pointer to the table itself. This is the only
+-    // dynamic relocation needed.
+-    Printer.OutStreamer->switchSection(AsyncTablePointersSections);
+-    auto PtrSize = Printer.getPointerSize();
+-    Printer.emitAlignment(Align(PtrSize));
+-    Printer.OutStreamer->emitLabel(
+-        Ctx.getOrCreateSymbol(AsyncTablePtrSymbolName));
+-    Printer.OutStreamer->emitValue(MCSymbolRefExpr::create(ArraySym, Ctx),
+-                                   PtrSize);
++    // Place the table at the end of .text, after every funclet it describes, so
++    // that every entry is an assembly-time constant and the table stays with
++    // the code through linking.
++    // CHANGED: align the table. It used to start wherever the last function
++    // ended, which on x86 can be any byte.
++    // CHANGED: temporary labels for the table and slot, rather than the fixed
++    // names "__async_table" and "__async_table_ptr". A fixed, non-temporary
++    // name is an error if the module defines a symbol with that name, silently
++    // captures references to an external one, and breaks if several modules
++    // are emitted into one MCContext. Temporary labels stay out of the symbol
++    // table (the slot's relocation is against .text anyway), so tools show the
++    // table as the tail of the last function in .text.
++    Printer.OutStreamer->switchSection(TextSec);
++    Printer.emitAlignment(Align(4));
++    MCSymbol *TableSym = Printer.createTempSymbol("async_table");
++    Printer.OutStreamer->emitLabel(TableSym);
++    emitTable(*TableSym);
++
++    // Emit this object's slot: the offset from the slot to the table.
++    Printer.OutStreamer->switchSection(createAsyncTablesSection(Ctx, *TextSec));
++    Printer.emitAlignment(Align(4));
++    MCSymbol *SlotSym = Printer.createTempSymbol("async_table_ptr");
++    Printer.OutStreamer->emitLabel(SlotSym);
++    Printer.OutStreamer->emitValue(
++        MCBinaryExpr::createSub(MCSymbolRefExpr::create(TableSym, Ctx),
++                                MCSymbolRefExpr::create(SlotSym, Ctx), Ctx),
++        4);
+   }
+ 
+ private:
+-  SmallVector<MCSymbol *> Starts;
+-  SmallVector<MCSymbol *> Ends;
+-  SmallVector<AsyncKind> AsyncKinds;
++  struct Entry {
++    MCSymbol *Start;
++    MCSymbol *End;
++    AsyncKind Kind;
++  };
++  SmallVector<Entry> Entries;
++  /// Start label of the async funclet currently being emitted, if it gets an
++  /// entry.
++  MCSymbol *PendingStart = nullptr;
++  AsyncKind PendingKind = AsyncKind::NotAsync;
+   AsmPrinter &Printer;
+ 
+-  /// Emits the contents for "__async_table", i.e. a list of tuples, one per
+-  /// async funclets:
+-  ///   (FuncStart, FuncSize, AsyncKind)
+-  /// To save a dynamic relocation, FuncStart is expressed as the distance to
+-  /// __async_table. The size is the distance between the start and end of the
+-  /// function:
+-  ///   (FuncStart - __async_table), (FuncEnd - FuncStart), AsyncKind
+-  void emitTable(MCSymbol &ArraySym) {
+-    // Emit a header with a version number and a bitfield, 4 bytes each.
+-    // For version 1, the LSB identifies whether the table is sorted by address.
+-    Printer.OutStreamer->emitInt64(1); // Version 1
+-    Printer.OutStreamer->emitInt64(0); // Not sorted.
++  /// Emits the header and entries of the table; see the layout at the top of
++  /// this section.
++  void emitTable(MCSymbol &TableSym) {
++    // CHANGED: the table is now marked sorted. All entries are in .text, in
++    // the order the functions were emitted, and the assembler lays out a
++    // section's contents in emission order, so addresses only increase.
++    constexpr uint32_t SortedFlag = 1;
++    Printer.OutStreamer->emitInt32(1);              // Version
++    Printer.OutStreamer->emitInt32(SortedFlag);     // Flags
++    Printer.OutStreamer->emitInt32(Entries.size()); // NumEntries
+ 
+     MCContext &Ctx = Printer.OutContext;
+-    for (auto [Start, End, Kind] : llvm::zip(Starts, Ends, AsyncKinds)) {
+-      const MCExpr *BeginExp =
+-          MCBinaryExpr::createSub(MCSymbolRefExpr::create(&ArraySym, Ctx),
+-                                  MCSymbolRefExpr::create(Start, Ctx), Ctx);
++    for (const Entry &E : Entries) {
++      // Positive, since the table follows all the funclets in .text.
++      // CHANGED: comment only. It used to say FuncStart - __async_table, but
++      // the code computes the reverse.
++      const MCExpr *OffsetExp =
++          MCBinaryExpr::createSub(MCSymbolRefExpr::create(&TableSym, Ctx),
++                                  MCSymbolRefExpr::create(E.Start, Ctx), Ctx);
+       const MCExpr *SizeExp =
+-          MCBinaryExpr::createSub(MCSymbolRefExpr::create(End, Ctx),
+-                                  MCSymbolRefExpr::create(Start, Ctx), Ctx);
+-      // For space efficiency, emit AsyncKind in the top two bits of the size.
+-      uint32_t KindMask = static_cast<uint32_t>(Kind) << 30;
+-      SizeExp = MCBinaryExpr::createOr(MCConstantExpr::create(KindMask, Ctx),
+-                                       SizeExp, Ctx);
+-      Printer.OutStreamer->emitValue(BeginExp, 4);
++          MCBinaryExpr::createSub(MCSymbolRefExpr::create(E.End, Ctx),
++                                  MCSymbolRefExpr::create(E.Start, Ctx), Ctx);
++      // For space efficiency, store AsyncKind in the top two bits of the size.
++      // CHANGED: add the kind rather than OR it in. The value is the same, as
++      // the size is below 2^30, but "A - B + C" is a relocatable expression
++      // and "C | (A - B)" is not. That matters on targets with linker
++      // relaxation (RISC-V and LoongArch with +relax, which clang enables by
++      // default on RISC-V): there the assembler cannot compute distances
++      // across relaxable code and has to emit relocations, and the OR was a
++      // hard error ("expected relocatable expression").
++      // NOTE: so on those targets entries are pairs of ADD32/SUB32 relocations
++      // rather than constants. They are static and stay within .text, so they
++      // don't affect garbage collection, but the table is not relocation-free
++      // there.
++      // NOTE: a funclet of 1GiB or more would silently corrupt its kind.
++      assert(static_cast<uint32_t>(E.Kind) < 4 && "AsyncKind must fit 2 bits");
++      uint32_t KindBits = static_cast<uint32_t>(E.Kind) << 30;
++      SizeExp = MCBinaryExpr::createAdd(
++          SizeExp, MCConstantExpr::create(KindBits, Ctx), Ctx);
++      Printer.OutStreamer->emitValue(OffsetExp, 4);
+       Printer.OutStreamer->emitValue(SizeExp, 4);
+     }
+   }
+@@ -852,7 +1001,15 @@ bool AsmPrinter::doInitialization(Module &M) {
+     Handlers.push_back(std::make_unique<WinCFGuard>(this));
+ 
+   // BEGIN SWIFT
+-  Handlers.push_back(std::make_unique<AsyncFuncHandler>(*this));
++  // CHANGED: emit the Swift async funclet table on ELF only, for now. Darwin
++  // identifies async funclets another way (see
++  // swift/lib/LLVMPasses/LLVMEmitAsyncEntryReturnMetadata.cpp), and on Mach-O
++  // the entries could not be relocation-free anyway: ld64 can move or strip
++  // each function (atom) independently, so the assembler emits a relocation
++  // pair per entry, which keeps every funclet alive under -dead_strip. COFF is
++  // not done.
++  if (TM.getTargetTriple().isOSBinFormatELF())
++    Handlers.push_back(std::make_unique<AsyncFuncHandler>(*this));
+   // END SWIFT
+ 
+   for (auto &Handler : Handlers)
+diff --git a/llvm/test/CodeGen/AArch64/swift-async-table-elf.ll b/llvm/test/CodeGen/AArch64/swift-async-table-elf.ll
+new file mode 100644
+index 000000000000..8c0bda4add26
+--- /dev/null
++++ b/llvm/test/CodeGen/AArch64/swift-async-table-elf.ll
+@@ -0,0 +1,122 @@
++; Swift async funclet table (downstream Swift feature; see AsyncFuncHandler in
++; llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp).
++;
++; RUN: llc -mtriple=aarch64-linux-gnu < %s | FileCheck %s --check-prefix=ASM
++; RUN: llc -mtriple=aarch64-linux-gnu -filetype=obj < %s -o %t.o
++; RUN: llvm-readelf -S -r %t.o | FileCheck %s --check-prefix=OBJ
++; RUN: llvm-objdump -d -j .text %t.o | FileCheck %s --check-prefix=TABLE
++;
++; The table only covers funclets in .text, so with -function-sections nothing
++; is emitted at all. Nor for execute-only code, where the table can't be read.
++; (The x86 test checks nothing is emitted for Mach-O and COFF; this file can't,
++; as Mach-O can't lower its COMDAT.)
++; RUN: llc -mtriple=aarch64-linux-gnu -function-sections < %s | FileCheck %s --check-prefix=NONE
++; RUN: llc -mtriple=aarch64-linux-gnu -mattr=+execute-only < %s | FileCheck %s --check-prefix=NONE
++
++; NONE-NOT: async_table
++
++; No debug info or EH here, so AsmPrinter makes no function begin label and the
++; handler emits its own.
++; ASM-LABEL: entry:
++; ASM-NEXT:  .Lasync_func_begin0:
++define void @entry() "async_entry" {
++  ret void
++}
++
++; ASM-LABEL: cont:
++; ASM-NEXT:  .Lasync_func_begin1:
++define void @cont() "async_continuation" {
++  ret void
++}
++
++; ASM-LABEL: not_async:
++; ASM-NOT:   .Lasync_func_begin
++define void @not_async() {
++  ret void
++}
++
++; Not in .text, so no entry.
++; ASM-LABEL: comdat_cont:
++; ASM-NOT:   .Lasync_func_begin
++$comdat_cont = comdat any
++define linkonce_odr void @comdat_cont() "async_continuation" comdat {
++  ret void
++}
++
++; Not in .text, so no entry.
++; ASM-LABEL: explicit_section:
++; ASM-NOT:   .Lasync_func_begin
++define void @explicit_section() "async_continuation" section ".text.custom" {
++  ret void
++}
++
++; EH makes AsmPrinter create a function begin label, which is reused.
++; ASM-LABEL: ret_with_eh:
++; ASM-NEXT:  .Lfunc_begin0:
++; ASM-NOT:   .Lasync_func_begin
++define void @ret_with_eh() "async_ret" personality ptr @__gxx_personality_v0 {
++  invoke void @may_throw() to label %ok unwind label %lp
++ok:
++  ret void
++lp:
++  %x = landingpad { ptr, i32 } cleanup
++  ret void
++}
++
++declare void @may_throw()
++declare i32 @__gxx_personality_v0(...)
++
++; The table goes at the end of .text: header (version, flags = sorted, count),
++; then one entry per funclet in .text, in emission (= address) order.
++; Kinds: entry 0, ret 1, continuation 2, added in as kind << 30.
++; ASM:            .text
++; ASM-NEXT:       .p2align 2
++; ASM-NEXT:  .Lasync_table0:
++; ASM-NEXT:       .word 1
++; ASM-NEXT:       .word 1
++; ASM-NEXT:       .word 3
++; ASM-NEXT:       .word .Lasync_table0-.Lasync_func_begin0
++; ASM-NEXT:       .word .Lfunc_end0-.Lasync_func_begin0+0
++; ASM-NEXT:       .word .Lasync_table0-.Lasync_func_begin1
++; ASM-NEXT:       .word .Lfunc_end1-.Lasync_func_begin1+2147483648
++; ASM-NEXT:       .word .Lasync_table0-.Lfunc_begin0
++; ASM-NEXT:       .word .Lfunc_end5-.Lfunc_begin0+1073741824
++;
++; One slot per object, linked to .text, holding a relative offset.
++; ASM:            .section swift5_async_tables,"ao",@progbits,.text
++; ASM-NEXT:       .p2align 2
++; ASM-NEXT:  .Lasync_table_ptr0:
++; ASM-NEXT:       .word .Lasync_table0-.Lasync_table_ptr0
++
++; Read-only, SHF_LINK_ORDER (A = alloc, L = link order), and no relocations in
++; .text from the table: the only relocation in .text is the call to may_throw.
++; The slot has the single static PC-relative relocation, to the table at
++; .text+0x24.
++; OBJ:      swift5_async_tables PROGBITS {{.*}} AL
++; OBJ:      Relocation section '.rela.text'
++; OBJ-SAME: contains 1 entries
++; OBJ:      R_AARCH64_CALL26 {{.*}} may_throw
++; OBJ:      Relocation section '.relaswift5_async_tables'
++; OBJ-SAME: contains 1 entries
++; OBJ:      R_AARCH64_PREL32 {{.*}} .text + 24
++
++; The entries resolve to constants in the object file. Layout: entry at 0x0
++; (4 bytes), cont at 0x4 (4 bytes), not_async at 0x8, ret_with_eh at 0xc
++; (0x18 bytes), table at 0x24. The table's label is temporary, so the
++; disassembler shows it as the tail of ret_with_eh.
++; TABLE:       <entry>:
++; TABLE-NEXT:  0: {{.*}} ret
++; TABLE:       <ret_with_eh>:
++; TABLE:       20: {{.*}} ret
++; TABLE-NEXT:  24: {{.*}} .word 0x00000001
++; TABLE-NEXT:  28: {{.*}} .word 0x00000001
++; TABLE-NEXT:  2c: {{.*}} .word 0x00000003
++;                  entry: 0x24 - 0x0, kind 0, size 4
++; TABLE-NEXT:  30: {{.*}} .word 0x00000024
++; TABLE-NEXT:  34: {{.*}} .word 0x00000004
++;                  cont: 0x24 - 0x4, kind 2, size 4
++; TABLE-NEXT:  38: {{.*}} .word 0x00000020
++; TABLE-NEXT:  3c: {{.*}} .word 0x80000004
++;                  ret_with_eh: 0x24 - 0xc, kind 1, size 0x18
++; TABLE-NEXT:  40: {{.*}} .word 0x00000018
++; TABLE-NEXT:  44: {{.*}} .word 0x40000018
+diff --git a/llvm/test/CodeGen/RISCV/swift-async-table-elf.ll b/llvm/test/CodeGen/RISCV/swift-async-table-elf.ll
+new file mode 100644
+index 000000000000..530c067c09ef
+--- /dev/null
++++ b/llvm/test/CodeGen/RISCV/swift-async-table-elf.ll
+@@ -0,0 +1,33 @@
++; Swift async funclet table on RISC-V (downstream Swift feature; see
++; AsyncFuncHandler in llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp).
++;
++; With linker relaxation the assembler can't compute distances across
++; relaxable code (here, the call), so table entries become ADD32/SUB32
++; relocation pairs instead of constants. The kind is added to the size, rather
++; than ORed in, so it can travel as an addend; an OR used to be a hard error
++; ("expected relocatable expression").
++; RUN: llc -mtriple=riscv64-linux-gnu -mattr=+relax -filetype=obj < %s -o %t.relax.o
++; RUN: llvm-readelf -r %t.relax.o | FileCheck %s --check-prefix=RELAX
++;
++; Without relaxation the entries are constants again.
++; RUN: llc -mtriple=riscv64-linux-gnu -mattr=-relax -filetype=obj < %s -o %t.norelax.o
++; RUN: llvm-readelf -r %t.norelax.o | FileCheck %s --check-prefix=NORELAX
++
++declare void @callee()
++
++define void @cont() "async_continuation" {
++  call void @callee()
++  ret void
++}
++
++; Offset (table - start), then size + (kind 2 << 30).
++; RELAX:      Relocation section '.rela.text'
++; RELAX:      R_RISCV_CALL_PLT {{.*}} callee
++; RELAX:      R_RISCV_ADD32
++; RELAX-NEXT: R_RISCV_SUB32
++; RELAX-NEXT: R_RISCV_ADD32 {{.*}} + 80000000
++; RELAX-NEXT: R_RISCV_SUB32
++
++; NORELAX:     Relocation section '.rela.text'
++; NORELAX-SAME: contains 1 entries
++; NORELAX:     R_RISCV_CALL_PLT {{.*}} callee
+diff --git a/llvm/test/CodeGen/X86/swift-async-table-elf.ll b/llvm/test/CodeGen/X86/swift-async-table-elf.ll
+new file mode 100644
+index 000000000000..38cfaef88fbf
+--- /dev/null
++++ b/llvm/test/CodeGen/X86/swift-async-table-elf.ll
+@@ -0,0 +1,47 @@
++; Swift async funclet table on x86-64 ELF (downstream Swift feature; see
++; AsyncFuncHandler in llvm/lib/CodeGen/AsmPrinter/AsmPrinter.cpp). The AArch64
++; test covers the details; this one checks the parts that differ on x86.
++;
++; RUN: llc -mtriple=x86_64-linux-gnu < %s | FileCheck %s
++; RUN: llc -mtriple=x86_64-linux-gnu -filetype=obj < %s -o %t.o
++; RUN: llvm-readelf -S -r %t.o | FileCheck %s --check-prefix=OBJ
++;
++; ELF only for now: nothing for Mach-O or COFF. And nothing with the large code
++; model, which puts code in .ltext rather than .text.
++; RUN: llc -mtriple=x86_64-apple-macos < %s | FileCheck %s --check-prefix=NONE
++; RUN: llc -mtriple=x86_64-windows-msvc < %s | FileCheck %s --check-prefix=NONE
++; RUN: llc -mtriple=x86_64-linux-gnu -code-model=large < %s | FileCheck %s --check-prefix=NONE
++
++; NONE-NOT: async_table
++; NONE-NOT: async_func_begin
++
++define void @entry() "async_entry" {
++  ret void
++}
++
++define void @cont() "async_continuation" {
++  ret void
++}
++
++; Functions can end on any byte on x86, so the table is aligned explicitly.
++; CHECK:            .size cont, .Lfunc_end1-cont
++; CHECK:            .p2align 2
++; CHECK-NEXT:  .Lasync_table0:
++; CHECK-NEXT:       .long 1
++; CHECK-NEXT:       .long 1
++; CHECK-NEXT:       .long 2
++; CHECK-NEXT:       .long .Lasync_table0-.Lasync_func_begin0
++; CHECK-NEXT:       .long .Lfunc_end0-.Lasync_func_begin0+0
++; CHECK-NEXT:       .long .Lasync_table0-.Lasync_func_begin1
++; CHECK-NEXT:       .long .Lfunc_end1-.Lasync_func_begin1+2147483648
++; CHECK:            .section swift5_async_tables,"ao",@progbits,.text
++; CHECK-NEXT:       .p2align 2
++; CHECK-NEXT:  .Lasync_table_ptr0:
++; CHECK-NEXT:       .long .Lasync_table0-.Lasync_table_ptr0
++
++; No relocations in .text at all, and one static PC-relative one for the slot.
++; OBJ:      swift5_async_tables PROGBITS {{.*}} AL
++; OBJ-NOT:  .rela.text
++; OBJ:      Relocation section '.relaswift5_async_tables'
++; OBJ-SAME: contains 1 entries
++; OBJ:      R_X86_64_PC32 {{.*}} .text
