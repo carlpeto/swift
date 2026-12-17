@@ -31,6 +31,26 @@
 
 #include <inttypes.h>
 
+#if defined(__cplusplus) && (defined(__linux__) || defined(_WIN32))
+namespace swift {
+
+class AsyncContext;
+
+/// Call `resume(context)`.
+///
+/// The concurrency runtime resumes tasks through this function.  Because
+/// async functions call each other with tail calls, the async function that
+/// is running then has this function's return address as its own return
+/// address, which lets the backtracer find async frames without symbols.  See
+/// `_swift_backtrace_resumeTrampolineReturnAddress()`.
+SWIFT_RUNTIME_EXPORT
+void swift_task_enterAsyncTrampoline(
+    SWIFT_CC(swiftasync) void (*resume)(SWIFT_ASYNC_CONTEXT AsyncContext *),
+    AsyncContext *context);
+
+} // namespace swift
+#endif
+
 #ifdef __cplusplus
 namespace swift {
 namespace runtime {
@@ -76,6 +96,16 @@ char *_swift_backtrace_demangle(const char *mangledName,
                                 size_t mangledNameLength,
                                 char *outputBuffer,
                                 size_t *outputBufferSize);
+
+#if defined(__linux__) || defined(_WIN32)
+/// Get the return address of the call to the async function inside
+/// `swift_task_enterAsyncTrampoline()`.
+///
+/// @returns the return address, or 0 if it is unknown.
+SWIFT_RUNTIME_STDLIB_SPI
+uint64_t _swift_backtrace_resumeTrampolineReturnAddress(void);
+#endif
+
 #ifdef __cplusplus
 } // namespace backtrace
 } // namespace runtime

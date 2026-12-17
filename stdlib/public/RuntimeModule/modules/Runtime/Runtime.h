@@ -38,6 +38,12 @@ char *_swift_backtrace_demangle(const char *rawName,
                                 char *outputBuffer,
                                 size_t *outputBufferSize);
 
+#if defined(__linux__) || defined(_WIN32)
+// Returns the return address of the call to the async function inside
+// swift_task_enterAsyncTrampoline(), or 0 if it is unknown
+uint64_t _swift_backtrace_resumeTrampolineReturnAddress(void);
+#endif
+
 // Demangle the given Swift mangled identifier.
 // 
 // An output buffer must be passed into which the demangled string will be written.

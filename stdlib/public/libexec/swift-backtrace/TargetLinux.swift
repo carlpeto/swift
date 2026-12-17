@@ -49,6 +49,7 @@ class Target {
   var pid: pid_t
   var name: String
   var concurrencyTaskRegistryAddr: UInt64?
+  var resumeTrampolineReturnAddress: UInt64
   var signal: UInt64
   var faultAddress: Address
   var crashingThread: TargetThread.ThreadID
@@ -137,6 +138,7 @@ class Target {
     signal = crashInfo.signal
     faultAddress = crashInfo.fault_address
     concurrencyTaskRegistryAddr = crashInfo.concurrency_task_registry_addr
+    resumeTrampolineReturnAddress = crashInfo.resume_trampoline_return_addr
 
     images = ImageMap.capture(using: reader, forProcess: Int(pid))
 
@@ -179,7 +181,9 @@ class Target {
                                             algorithm: unwindAlgorithm,
                                             limit: limit,
                                             offset: 0,
-                                            top: top)
+                                            top: top,
+                                            resumeTrampolineReturnAddress:
+                                              resumeTrampolineReturnAddress)
 
       let shouldSymbolicate: Bool
       var options: Backtrace.SymbolicationOptions
@@ -250,7 +254,9 @@ class Target {
                                                    algorithm: unwindAlgorithm,
                                                    limit: limit,
                                                    offset: 0,
-                                                   top: top) else {
+                                                   top: top,
+                                                   resumeTrampolineReturnAddress:
+                                                     resumeTrampolineReturnAddress) else {
         print("unable to capture backtrace from context for thread \(ndx)")
         continue
       }

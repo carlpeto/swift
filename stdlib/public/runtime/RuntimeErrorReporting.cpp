@@ -293,6 +293,20 @@ void swift::printCurrentBacktrace(unsigned framesToSkip) {
     fprintf(stderr, "<backtrace unavailable>\n");
 }
 
+#if defined(__linux__) || defined(_WIN32)
+// This lives here rather than in Backtrace.cpp because the concurrency
+// runtime calls it even when backtracing support isn't built.
+namespace swift {
+SWIFT_RUNTIME_EXPORT SWIFT_NOINLINE SWIFT_USED
+__attribute__((disable_tail_calls))
+void swift_task_enterAsyncTrampoline(
+    SWIFT_CC(swiftasync) void (*resume)(SWIFT_ASYNC_CONTEXT AsyncContext *),
+    AsyncContext *context) {
+  resume(context);
+}
+} // namespace swift
+#endif
+
 // Report a message to any forthcoming crash log.
 static void
 reportOnCrash(uint32_t flags, const char *message)
