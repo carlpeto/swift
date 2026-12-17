@@ -201,7 +201,7 @@ static inline void taskInvokeWithExclusionValue(
 
     auto traceHandle =
         concurrency::trace::job_run_begin(task, serialExecutor, taskExecutor);
-    task->runInFullyEstablishedContext();
+    resumeTaskFromSynchronousCode(task);
     concurrency::trace::job_run_end(traceHandle);
 
 #if SWIFT_CONCURRENCY_ENABLE_PRIORITY_ESCALATION
@@ -2583,7 +2583,7 @@ static void runOnAssumedThread(AsyncTask *task, SerialExecutorRef executor,
   trackingInfo.enterAndShadow(executor, task->getPreferredTaskExecutor());
 
   // Run the new task.
-  task->runInFullyEstablishedContext();
+  resumeTaskFromSynchronousCode(task);
 
   // Leave the tracking frame, and give up the current actor if
   // we have one.

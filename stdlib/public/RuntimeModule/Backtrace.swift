@@ -16,6 +16,10 @@
 
 import Swift
 
+#if os(Linux) || os(Android)
+@_implementationOnly import BacktracingImpl.Runtime
+#endif
+
 // #if os(anyAppleOS)
 // internal import Darwin
 // #elseif os(Windows)
@@ -327,13 +331,25 @@ public struct Backtrace: CustomStringConvertible, Sendable {
     // N.B. We use offset+1 here to skip this frame, rather than inlining
     //      this code into the client.
     return try HostContext.withCurrentContext { ctx in
-      try capture(from: ctx,
-                  using: reader,
-                  images: theImages,
-                  algorithm: algorithm,
-                  limit: limit,
-                  offset: offset + 1,
-                  top: top)
+      #if os(Linux) || os(Android)
+      return try capture(from: ctx,
+                         using: reader,
+                         images: theImages,
+                         algorithm: algorithm,
+                         limit: limit,
+                         offset: offset + 1,
+                         top: top,
+                         resumeTrampolineReturnAddress:
+                           _swift_backtrace_resumeTrampolineReturnAddress())
+      #else
+      return try capture(from: ctx,
+                         using: reader,
+                         images: theImages,
+                         algorithm: algorithm,
+                         limit: limit,
+                         offset: offset + 1,
+                         top: top)
+      #endif
     }
   }
 
@@ -541,4 +557,45 @@ extension Backtrace {
         fatalError()
     }
   }
+
+  #if os(Linux) || os(Android)
+  /// `resumeTrampolineReturnAddress` is the return address of the call to the
+  /// async function inside `swift_task_enterAsyncTrampoline()` in the process
+  /// that `memoryReader` reads, or 0 if it is unknown.  The unwinder uses it
+  /// to spot async frames.
+  @_spi(Internal)
+  @inlinable
+  public static func capture<Ctx: CaptureableContext, Rdr: MemoryReader>(
+    from context: Ctx,
+    using memoryReader: Rdr,
+    images: ImageMap?,
+    algorithm: UnwindAlgorithm,
+    limit: Int? = 64,
+    offset: Int = 0,
+    top: Int = 16,
+    resumeTrampolineReturnAddress: UInt64
+  ) throws -> Backtrace {
+    let unwinder =
+      FramePointerUnwinder(context: context,
+                           images: images,
+                           memoryReader: memoryReader,
+                           followAsyncFrames: algorithm != .framePointer,
+                           resumeTrampolineReturnAddress:
+                             resumeTrampolineReturnAddress)
+    if let limit = limit {
+      let limited = LimitSequence(unwinder,
+                                  limit: limit,
+                                  offset: offset,
+                                  top: top)
+
+      return Backtrace(architecture: context.architecture,
+                       frames: limited,
+                       images: images)
+    }
+
+    return Backtrace(architecture: context.architecture,
+                     frames: unwinder.dropFirst(offset),
+                     images: images)
+  }
+  #endif
 }

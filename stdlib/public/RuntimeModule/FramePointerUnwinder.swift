@@ -33,6 +33,13 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
 
   #if os(Linux) || os(Android)
   var images: ImageMap?
+
+  /// The return address of the call to the async function inside
+  /// `swift_task_enterAsyncTrampoline()`, or 0 if it is unknown.
+  var resumeTrampolineReturnAddress: Address
+
+  /// Whether `pc` is a return address, which is true for all but frame 0.
+  var pcIsReturnAddress: Bool
   #endif
 
   var reader: MemoryReader
@@ -79,8 +86,60 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
     // On Linux, the unwinder needs images in order to spot async frames
     #if os(Linux) || os(Android)
     self.images = images
+    resumeTrampolineReturnAddress = 0
+    pcIsReturnAddress = false
     #endif
   }
+
+  #if os(Linux) || os(Android)
+  /// If `resumeTrampolineReturnAddress` is not 0, it is the return address of
+  /// the call to the async function inside
+  /// `swift_task_enterAsyncTrampoline()` in the process being unwound, and the
+  /// unwinder uses it instead of symbol names to spot async frames.
+  @_specialize(exported: true, kind: full, where C == HostContext, M == UnsafeLocalMemoryReader)
+  @_specialize(exported: true, kind: full, where C == HostContext, M == RemoteMemoryReader)
+  @_specialize(exported: true, kind: full, where C == HostContext, M == MemserverMemoryReader)
+  public init(context: Context,
+              images: ImageMap?,
+              memoryReader: MemoryReader,
+              followAsyncFrames: Bool,
+              resumeTrampolineReturnAddress: UInt64) {
+    self.init(context: context,
+              images: images,
+              memoryReader: memoryReader,
+              followAsyncFrames: followAsyncFrames)
+
+    let returnAddress = Address(truncatingIfNeeded: resumeTrampolineReturnAddress)
+    self.resumeTrampolineReturnAddress = returnAddress
+
+    #if arch(arm64)
+    // If frame 0 is an async function without a frame record, the link
+    // register still holds the trampoline's return address, and x22 holds
+    // the async context.  The link register also holds it in the trampoline
+    // just after the call returns, so ignore PCs near the return address.
+    let pc0 = stripPtrAuth(pc)
+    let distance = pc0 > returnAddress ? pc0 - returnAddress
+                                       : returnAddress - pc0
+    if followAsyncFrames && returnAddress != 0 && distance >= 64,
+       let arm64Context = context as? ARM64Context,
+       let lr = arm64Context.getRegister(.x30),
+       let x22 = arm64Context.getRegister(.x22),
+       stripPtrAuth(Address(truncatingIfNeeded: lr)) == returnAddress {
+      // An async function that does have a frame record is handled by
+      // isAsyncFrame(), which gets the async context from the frame.
+      let savedLR = try? reader.fetch(
+        from: MemoryReader.Address(stripPtrAuth(fp)
+                                     &+ Address(MemoryLayout<Address>.size)),
+        as: Address.self
+      )
+      if savedLR.map({ stripPtrAuth($0) }) != returnAddress {
+        isAsync = true
+        asyncContext = Address(truncatingIfNeeded: x22)
+      }
+    }
+    #endif
+  }
+  #endif
 
   private func isAsyncSymbol(_ mangledName: String) -> Bool {
     let mangledUTF8 = mangledName.utf8
@@ -114,7 +173,15 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
 
     // On Linux, we need to examine the PC to see if this is an async frame
     #if os(Linux) || os(Android)
-    guard let address = Backtrace.Address(pc) else {
+    // If we know the trampoline's return address, isAsyncFrame() does this.
+    if resumeTrampolineReturnAddress != 0 {
+      return false
+    }
+
+    // A return address might be just past the end of the calling function.
+    let callerPC = pcIsReturnAddress ? pc &- 1 : pc
+
+    guard let address = Backtrace.Address(callerPC) else {
       return false
     }
 
@@ -153,11 +220,17 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
   #if os(Linux) || os(Android)
   @_specialize(exported: true, kind: full, where C == HostContext, M == MemserverMemoryReader)
   #endif
-  private func isAsyncFrame(_ storedFp: Address) -> Bool {
+  private func isAsyncFrame(_ storedFp: Address,
+                            returnAddress: Address) -> Bool {
     #if os(anyAppleOS) && (arch(arm64) || arch(arm64_32) || arch(x86_64))
     // On Darwin, we borrow a bit of the frame pointer to indicate async
     // stack frames
     return (storedFp & (1 << 60)) != 0
+    #elseif os(Linux) || os(Android)
+    // The async function that swift_task_enterAsyncTrampoline() called has the
+    // trampoline's return address in its frame record
+    return followAsyncFrames && resumeTrampolineReturnAddress != 0
+      && returnAddress == resumeTrampolineReturnAddress
     #else
     return false
     #endif
@@ -251,8 +324,11 @@ public struct FramePointerUnwinder<C: Context, M: MemoryReader>: Sequence, Itera
           return nil
         }
 
-        if !isAsyncFrame(next) {
+        if !isAsyncFrame(next, returnAddress: pc) {
           fp = next
+          #if os(Linux) || os(Android)
+          pcIsReturnAddress = true
+          #endif
           return .returnAddress(pc)
         }
       }

@@ -56,6 +56,12 @@ struct CrashInfo {
   // The memory address of the Task Registry in the crashed process,
   // populated immediately before spawning the backtracer.
   uint64_t concurrency_task_registry_addr;
+
+#if defined(__linux__) || defined(_WIN32)
+  // The return address of the call to the async function inside
+  // swift_task_enterAsyncTrampoline(), or 0 if it is unknown.
+  uint64_t resume_trampoline_return_addr;
+#endif
 };
 
 #ifdef __linux__

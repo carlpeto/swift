@@ -30,6 +30,9 @@
 #include "swift/Runtime/Error.h"
 #include "swift/Runtime/Exclusivity.h"
 #include "swift/Runtime/HeapObject.h"
+#if (defined(__linux__) || defined(_WIN32)) && !SWIFT_CONCURRENCY_EMBEDDED
+#include "swift/Runtime/Backtrace.h"
+#endif
 #include "swift/Threading/Mutex.h"
 #include "swift/Threading/Thread.h"
 #include "swift/Threading/ThreadSanitizer.h"
@@ -66,6 +69,18 @@ namespace swift {
 class AsyncTask;
 class TaskGroup;
 class ActiveTaskStatus;
+
+/// Resume `task` from synchronous runtime code.  This is an ordinary call, so
+/// async code must not use it in place of a tail call to
+/// `runInFullyEstablishedContext()`, or frames would accumulate on the stack.
+inline void resumeTaskFromSynchronousCode(AsyncTask *task) {
+#if (defined(__linux__) || defined(_WIN32)) && !SWIFT_CONCURRENCY_EMBEDDED
+  // Resume through the trampoline so the backtracer can find async frames.
+  swift_task_enterAsyncTrampoline(task->ResumeTask, task->ResumeContext);
+#else
+  task->runInFullyEstablishedContext();
+#endif
+}
 
 /// Allocate task-local memory on behalf of a specific task,
 /// not necessarily the current one.  Generally this should only be

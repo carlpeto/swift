@@ -336,9 +336,40 @@ bool writeProtectMemory(void *ptr, size_t size) {
 #endif
 #endif
 
+#if defined(__linux__) || defined(_WIN32)
+// The return address of the call to the async function inside
+// swift_task_enterAsyncTrampoline(), or 0 if it is unknown.
+uint64_t resumeTrampolineReturnAddress = 0;
+
+SWIFT_CC(swiftasync)
+void resumeTrampolineProbe(SWIFT_ASYNC_CONTEXT swift::AsyncContext *) {
+  resumeTrampolineReturnAddress
+    = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+}
+
+void findResumeTrampolineReturnAddress() {
+  // Load the probe through a volatile so that the compiler can't specialize
+  // the trampoline for it.
+  auto *volatile probe = &resumeTrampolineProbe;
+  swift::swift_task_enterAsyncTrampoline(probe, nullptr);
+
+  // The call should be a few instructions into the trampoline.
+  uintptr_t trampoline
+    = reinterpret_cast<uintptr_t>(&swift::swift_task_enterAsyncTrampoline);
+  if (resumeTrampolineReturnAddress <= trampoline
+      || resumeTrampolineReturnAddress - trampoline > 64)
+    resumeTrampolineReturnAddress = 0;
+}
+#endif
+
 } // namespace
 
 BacktraceInitializer::BacktraceInitializer() {
+#if defined(__linux__) || defined(_WIN32)
+  // Backtrace.capture() uses this too, so do it even if backtracing is off.
+  findResumeTrampolineReturnAddress();
+#endif
+
   const char *backtracing = swift::runtime::environment::SWIFT_BACKTRACE();
 
   // Force off for privileged processes.
@@ -1182,6 +1213,13 @@ _swift_backtrace_demangle(const char *mangledName,
   return nullptr;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+SWIFT_RUNTIME_STDLIB_SPI uint64_t
+_swift_backtrace_resumeTrampolineReturnAddress(void) {
+  return resumeTrampolineReturnAddress;
+}
+#endif
+
 #if SWIFT_BACKTRACE_ON_CRASH_SUPPORTED
 namespace {
 
@@ -1531,6 +1569,9 @@ _swift_spawnBacktracer(CrashInfo *crashInfo)
   _swift_formatAddress(crashInfo, addr_buf);
   
   crashInfo->concurrency_task_registry_addr = _swift_concurrency_task_registry_addr;
+#if defined(__linux__) || defined(_WIN32)
+  crashInfo->resume_trampoline_return_addr = resumeTrampolineReturnAddress;
+#endif
   
   #ifdef _WIN32
   _swift_formatUnsigned(GetCurrentProcessId(), pid_buf);
