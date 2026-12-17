@@ -64,11 +64,35 @@ public struct Win32Unwinder<C: Win32Context, M: MemoryReader>
 
   var reader: MemoryReader
 
+  /// The return address of the call to the async function inside
+  /// `swift_task_enterAsyncTrampoline()`, or 0 if it is unknown.
+  var resumeTrampolineReturnAddress: Address
+
+  var isAsync: Bool
+  var asyncContext: UInt64
+
   public init(
     context: Context,
     ntContext: UnsafeMutableRawPointer,
     images: ImageMap,
     memoryReader: MemoryReader) {
+    self.init(context: context,
+              ntContext: ntContext,
+              images: images,
+              memoryReader: memoryReader,
+              resumeTrampolineReturnAddress: 0)
+  }
+
+  /// If `resumeTrampolineReturnAddress` is not 0, it is the return address of
+  /// the call to the async function inside
+  /// `swift_task_enterAsyncTrampoline()` in the process being unwound, and the
+  /// unwinder uses it to spot async frames.
+  public init(
+    context: Context,
+    ntContext: UnsafeMutableRawPointer,
+    images: ImageMap,
+    memoryReader: MemoryReader,
+    resumeTrampolineReturnAddress: UInt64) {
     self.first = true
     self.done = false
     self.images = images
@@ -76,6 +100,10 @@ public struct Win32Unwinder<C: Win32Context, M: MemoryReader>
     self.ntContext = ntContext
     self.machineType = context.win32MachineType
     self.reader = memoryReader
+    self.resumeTrampolineReturnAddress =
+      Address(truncatingIfNeeded: resumeTrampolineReturnAddress)
+    self.isAsync = false
+    self.asyncContext = 0
 
     self.stackFrame = STACKFRAME64()
     self.stackFrame.AddrPC = ADDRESS64(Offset: DWORD64(context.programCounter),
@@ -91,7 +119,9 @@ public struct Win32Unwinder<C: Win32Context, M: MemoryReader>
       return nil
     }
 
-    // ###TODO: Async frame support
+    if isAsync {
+      return nextAsyncFrame()
+    }
 
     // We would like to avoid using the symbol helper API as it isn't thread
     // safe.  Since we already have most of the required code to implement the
@@ -199,7 +229,83 @@ public struct Win32Unwinder<C: Win32Context, M: MemoryReader>
     print("StackWalk64 returned \(hex(Address(stackFrame.AddrPC.Offset)))")
     #endif
 
-    return .returnAddress(Address(stackFrame.AddrPC.Offset))
+    let returnAddress = Address(stackFrame.AddrPC.Offset)
+
+    // The frame we just unwound returns into swift_task_enterAsyncTrampoline(),
+    // so it is the async function that the trampoline called.
+    if resumeTrampolineReturnAddress != 0
+         && returnAddress == resumeTrampolineReturnAddress,
+       let asyncContext = unwoundAsyncContext() {
+      self.isAsync = true
+      self.asyncContext = asyncContext
+      return nextAsyncFrame()
+    }
+
+    return .returnAddress(returnAddress)
+  }
+
+  private mutating func nextAsyncFrame() -> RichFrame<Address>? {
+    guard asyncContext != 0,
+          let parent = try? reader.fetch(from: asyncContext, as: UInt64.self),
+          let resume = try? reader.fetch(from: asyncContext + 8,
+                                         as: UInt64.self) else {
+      done = true
+      return nil
+    }
+
+    asyncContext = parent
+    return .asyncResumePoint(Address(truncatingIfNeeded: resume))
+  }
+
+  /// Returns the async context of the async function that we just unwound, or
+  /// nil if we can't find it.
+  ///
+  /// Async functions don't preserve the async context register, so after
+  /// unwinding one, it still holds the value it had in that function.  That
+  /// is often the function's async context, but not always, so only accept
+  /// it if it starts a plausible chain of contexts.
+  private func unwoundAsyncContext() -> UInt64? {
+    let candidate: UInt64
+    switch machineType {
+      case UInt32(IMAGE_FILE_MACHINE_AMD64):
+        candidate = ntContext.assumingMemoryBound(
+          to: WIN32_AMD64_CONTEXT.self
+        ).pointee.R14
+      case UInt32(IMAGE_FILE_MACHINE_ARM64):
+        candidate = ntContext.assumingMemoryBound(
+          to: WIN32_ARM64_CONTEXT.self
+        ).pointee.X.22
+      default:
+        return nil
+    }
+
+    var context = candidate
+    for _ in 0..<4096 {
+      // Async contexts are 16-byte aligned
+      guard context != 0 && context & 0xf == 0,
+            let parent = readAsyncContextWord(at: context),
+            let resume = readAsyncContextWord(at: context + 8),
+            images.indexOfImage(at: Backtrace.Address(resume)) != nil else {
+        return nil
+      }
+
+      if parent == 0 {
+        return candidate
+      }
+      context = parent
+    }
+
+    return nil
+  }
+
+  /// UnsafeLocalMemoryReader doesn't check addresses, and we can't trust
+  /// these ones yet, so read local memory with ReadProcessMemory() instead.
+  private func readAsyncContextWord(at address: UInt64) -> UInt64? {
+    if reader is UnsafeLocalMemoryReader {
+      return try? UncachedLocalMemoryReader().fetch(from: address,
+                                                    as: UInt64.self)
+    }
+    return try? reader.fetch(from: address, as: UInt64.self)
   }
 }
 

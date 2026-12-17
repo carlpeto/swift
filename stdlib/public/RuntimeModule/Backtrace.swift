@@ -16,7 +16,7 @@
 
 import Swift
 
-#if os(Linux) || os(Android)
+#if os(Linux) || os(Android) || os(Windows)
 @_implementationOnly import BacktracingImpl.Runtime
 #endif
 
@@ -100,7 +100,7 @@ public struct Backtrace: CustomStringConvertible, Sendable {
     /// Walk the frame pointers without following async frames.
     ///
     /// The result shows the machine stack, including frames inside the
-    /// Swift runtime.  On Windows, this is the same as `.auto`.
+    /// Swift runtime.  On Windows, this uses the same unwinder as `.auto`.
     @_spi(Unwinders) case framePointer
   }
 
@@ -331,7 +331,7 @@ public struct Backtrace: CustomStringConvertible, Sendable {
     // N.B. We use offset+1 here to skip this frame, rather than inlining
     //      this code into the client.
     return try HostContext.withCurrentContext { ctx in
-      #if os(Linux) || os(Android)
+      #if os(Linux) || os(Android) || os(Windows)
       return try capture(from: ctx,
                          using: reader,
                          images: theImages,
@@ -558,7 +558,7 @@ extension Backtrace {
     }
   }
 
-  #if os(Linux) || os(Android)
+  #if os(Linux) || os(Android) || os(Windows)
   /// `resumeTrampolineReturnAddress` is the return address of the call to the
   /// async function inside `swift_task_enterAsyncTrampoline()` in the process
   /// that `memoryReader` reads, or 0 if it is unknown.  The unwinder uses it
@@ -575,6 +575,32 @@ extension Backtrace {
     top: Int = 16,
     resumeTrampolineReturnAddress: UInt64
   ) throws -> Backtrace {
+    #if os(Windows)
+    return context.withNTContext { ntContext in
+      let unwinder =
+        Win32Unwinder(context: context,
+                      ntContext: ntContext,
+                      images: images!,
+                      memoryReader: memoryReader,
+                      resumeTrampolineReturnAddress:
+                        algorithm == .framePointer
+                          ? 0 : resumeTrampolineReturnAddress)
+      if let limit = limit {
+        let limited = LimitSequence(unwinder,
+                                    limit: limit,
+                                    offset: offset,
+                                    top: top)
+
+        return Backtrace(architecture: context.architecture,
+                         frames: limited,
+                         images: images)
+      }
+
+      return Backtrace(architecture: context.architecture,
+                       frames: unwinder.dropFirst(offset),
+                       images: images)
+    }
+    #else
     let unwinder =
       FramePointerUnwinder(context: context,
                            images: images,
@@ -596,6 +622,7 @@ extension Backtrace {
     return Backtrace(architecture: context.architecture,
                      frames: unwinder.dropFirst(offset),
                      images: images)
+    #endif
   }
   #endif
 }
