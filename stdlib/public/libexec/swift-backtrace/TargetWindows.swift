@@ -188,6 +188,7 @@ class Target {
   var faultAddress: Address
   var exceptionInfo: Address
   var concurrencyTaskRegistryAddr: UInt64?
+  var resumeTrampolineReturnAddress: UInt64
 
   var images: ImageMap
 
@@ -307,6 +308,7 @@ class Target {
     faultAddress = Address(truncatingIfNeeded: crashInfo.fault_address)
     exceptionInfo = Address(truncatingIfNeeded: crashInfo.exception_info)
     concurrencyTaskRegistryAddr = crashInfo.concurrency_task_registry_addr
+    resumeTrampolineReturnAddress = crashInfo.resume_trampoline_return_addr
 
     images = ImageMap.capture(for: UInt(bitPattern: hProcess))
 
@@ -355,7 +357,9 @@ class Target {
                                                    algorithm: unwindAlgorithm,
                                                    limit: limit,
                                                    offset: 0,
-                                                   top: top) else {
+                                                   top: top,
+                                                   resumeTrampolineReturnAddress:
+                                                     resumeTrampolineReturnAddress) else {
         print("swift-backtrace: unable to capture backtrace from context for thread \(id)",
               to: &standardError)
         exit(1)
@@ -419,7 +423,9 @@ class Target {
                                                    algorithm: unwindAlgorithm,
                                                    limit: limit,
                                                    offset: 0,
-                                                   top: top) else {
+                                                   top: top,
+                                                   resumeTrampolineReturnAddress:
+                                                     resumeTrampolineReturnAddress) else {
         print("swift-backtrace: unable to capture backtrace from context for thread \(thread.id)",
               to: &standardError)
         continue
